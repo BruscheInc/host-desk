@@ -71,6 +71,16 @@ const wrap = (fn) => async (req, res) => {
   } catch (e) { console.error(e); res.status(e.status || 400).json({ error: e.message || "Something went wrong." }); }
 };
 
+// The daily sync run authenticates with SYNC_KEY (only the /api/sync routes accept it).
+const syncWrap = (fn) => async (req, res) => {
+  const k = String(req.headers["x-sync-key"] || "");
+  if (process.env.SYNC_KEY && k && k.length === process.env.SYNC_KEY.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(process.env.SYNC_KEY))) {
+    req.user = { name: "Daily sync" };
+    try { return await fn(req, res); } catch (e) { console.error(e); return res.status(400).json({ error: e.message }); }
+  }
+  return wrap(fn)(req, res);
+};
+
 /* ---------- money logic ---------- */
 const counted = (t) => t.status === "Completed" || (/cancel/i.test(t.status) && Number(t.total) !== 0);
 const monthOf = (ts) => String(ts instanceof Date ? isoLocal(ts) : ts).slice(0, 7);
@@ -224,7 +234,7 @@ app.post("/api/import/ntta", wrap(async (req, res) => {
 // Trips: adds new ones and updates status, times, place and total. The fee breakdown stays as the monthly CSV set it.
 const ITEM_MAP = [[/on-trip charg/i, "evOn"], [/post-trip (re)?charg/i, "evPost"], [/toll/i, "tolls"], [/airport/i, "airportFee"], [/additional distance|excess/i, "excess"], [/clean/i, "cleaning"], [/late/i, "late"]];
 const itemKey = (label) => (ITEM_MAP.find(([re]) => re.test(label)) || [null, "other"])[1];
-app.post("/api/sync/turo", wrap(async (req, res) => {
+app.post("/api/sync/turo", syncWrap(async (req, res) => {
   const trips = Array.isArray(req.body && req.body.trips) ? req.body.trips : [];
   let added = 0, updated = 0, inv = 0;
   for (const t of trips) {
@@ -255,7 +265,7 @@ app.post("/api/sync/turo", wrap(async (req, res) => {
   res.json({ trips: trips.length, added, updated, invoices: inv });
 }));
 // Tolls read from the NTTA website (same fields as the XLSX export).
-app.post("/api/sync/ntta", wrap(async (req, res) => {
+app.post("/api/sync/ntta", syncWrap(async (req, res) => {
   const tolls = Array.isArray(req.body && req.body.tolls) ? req.body.tolls : [];
   let added = 0;
   for (const t of tolls) {
