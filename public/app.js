@@ -21,7 +21,7 @@ let ME = null, CACHE = {};
 async function api(path, opts = {}) {
   const r = await fetch(path, { method: opts.method || "GET", headers: { "Content-Type": "application/json", Authorization: "Bearer " + TOKEN }, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error(j.error || "Please sign in."); }
+  if (r.status === 401 && !/^\/api\/(login|setup)/.test(path)) { showLogin(); throw new Error(j.error || "Please sign in."); }
   if (!r.ok) throw new Error(j.error || "Something went wrong.");
   return j;
 }
@@ -42,10 +42,18 @@ document.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("modal").hidden) closeModal(); else closeDrawer(); } });
 
 /* ---------- login ---------- */
-function showLogin() { $("shell").hidden = true; $("login").hidden = false; }
+let SETUP = false;
+async function showLogin() {
+  $("shell").hidden = true; $("login").hidden = false;
+  try { SETUP = (await (await fetch("/api/setup")).json()).needed; } catch (e) { SETUP = false; }
+  $("lNameL").hidden = !SETUP;
+  $("login").querySelector("p.muted").textContent = SETUP ? "First time here: enter your email and choose a password (8+ characters)." : "Sign in to manage your Turo trips.";
+  $("login").querySelector("button").textContent = SETUP ? "Create my account" : "Sign in";
+  $("lPass").autocomplete = SETUP ? "new-password" : "current-password";
+}
 $("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault(); $("lErr").textContent = "";
-  try { const r = await api("/api/login", { method: "POST", body: { email: $("lEmail").value, password: $("lPass").value } }); TOKEN = r.token; try { localStorage.setItem("hd_token", TOKEN); } catch (x) {} boot(); }
+  try { const r = await api(SETUP ? "/api/setup" : "/api/login", { method: "POST", body: { name: $("lName").value, email: $("lEmail").value, password: $("lPass").value } }); TOKEN = r.token; try { localStorage.setItem("hd_token", TOKEN); } catch (x) {} boot(); }
   catch (err) { $("lErr").textContent = err.message; }
 });
 $("logout").addEventListener("click", async () => { try { await api("/api/logout", { method: "POST" }); } catch (e) {} TOKEN = ""; try { localStorage.removeItem("hd_token"); } catch (x) {} showLogin(); });

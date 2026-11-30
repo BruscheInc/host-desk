@@ -133,6 +133,20 @@ app.post("/api/login", async (req, res) => {
     res.json({ token, user: { name: u.name, email: u.email, role: u.role } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+// First sign-in: while there are no users, the owner (ADMIN_EMAIL) sets a password in the app.
+app.get("/api/setup", async (req, res) => { try { const n = (await db(`SELECT count(*)::int AS n FROM hk_users`)).rows[0].n; res.json({ needed: n === 0 && !!process.env.ADMIN_EMAIL }); } catch (e) { res.json({ needed: false }); } });
+app.post("/api/setup", async (req, res) => {
+  try {
+    const n = (await db(`SELECT count(*)::int AS n FROM hk_users`)).rows[0].n;
+    const { name, email, password } = req.body || {};
+    if (n > 0) return res.status(400).json({ error: "Setup is already done. Sign in instead." });
+    if (!process.env.ADMIN_EMAIL || String(email || "").trim().toLowerCase() !== process.env.ADMIN_EMAIL.toLowerCase()) return res.status(403).json({ error: "Use the owner's email address." });
+    const u = await createUser(String(name || "Jose").trim() || "Jose", email, password);
+    const token = crypto.randomBytes(24).toString("hex");
+    await db(`INSERT INTO hk_sessions (token,user_id,expires_at) VALUES ($1,$2,now()+interval '60 days')`, [token, u.id]);
+    res.json({ token, user: u });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 app.post("/api/logout", wrap(async (req, res) => { await db(`DELETE FROM hk_sessions WHERE token=$1`, [tokenOf(req)]); res.json({ ok: true }); }));
 app.get("/api/me", wrap(async (req, res) => res.json({ user: req.user, ai: !!process.env.ANTHROPIC_API_KEY })));
 
