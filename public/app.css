@@ -175,3 +175,10 @@ details>summary{cursor:pointer;font-weight:600;padding:6px 0}
 
 .drawer-card,.modal-card,.sheet-card{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 body.locked{overflow:hidden}
+
+/* People editor */
+.perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:4px 16px}
+label.chk{font-weight:500;color:var(--ink);align-items:flex-start;flex-wrap:nowrap;padding:6px 0;cursor:pointer}
+label.chk input{width:20px;min-height:20px;height:20px;flex:none;margin:1px 0 0}
+label.chk .hint{display:block;font-size:12px;color:var(--mute);font-weight:400}
+a[hidden],button[hidden]{display:none!important}

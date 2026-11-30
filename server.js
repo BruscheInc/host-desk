@@ -34,6 +34,9 @@ async function migrate() {
   await db(`CREATE UNIQUE INDEX IF NOT EXISTS hk_invoices_no ON hk_invoices (invoice_no) WHERE invoice_no IS NOT NULL`);
   await db(`ALTER TABLE hk_invoices ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'`);
   await db(`ALTER TABLE hk_trips ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ`);
+  // Permissions: admins see everything and manage people. Everyone else gets the features in perms, on the cars in cars (null = all cars).
+  await db(`ALTER TABLE hk_users ADD COLUMN IF NOT EXISTS perms JSONB NOT NULL DEFAULT '[]'`);
+  await db(`ALTER TABLE hk_users ADD COLUMN IF NOT EXISTS cars JSONB`);
   // Repair: an early sync read some finished trips' dates a year ahead (Turo hides the year). A finished trip can't be in the future.
   await db(`UPDATE hk_trips SET start_at=start_at - interval '1 year', end_at=end_at - interval '1 year'
     WHERE (status = 'Completed' AND start_at > now() + interval '2 days') OR (status ILIKE '%cancel%' AND start_at > now() + interval '150 days')`);
@@ -64,8 +67,24 @@ async function createUser(name, email, pw, role = "admin") {
 const tokenOf = (req) => String(req.headers.authorization || "").replace(/^Bearer /i, "");
 async function userOf(req) {
   const t = tokenOf(req); if (!t) return null;
-  return (await db(`SELECT u.id,u.name,u.email,u.role FROM hk_sessions s JOIN hk_users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at>now()`, [t])).rows[0] || null;
+  const u = (await db(`SELECT u.id,u.name,u.email,u.role,u.perms,u.cars FROM hk_sessions s JOIN hk_users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at>now()`, [t])).rows[0];
+  return u ? withAccess(u) : null;
 }
+// What each permission opens. Admin = all of these plus managing people.
+const PERMS = { overview: "Overview", trips: "Trips", money: "See earnings and money amounts", tolls: "Tolls", invoices: "See invoices", invoiceEdit: "Record and edit invoices",
+  shared: "Shared car split", messages: "Messages and welcome texts", import: "Import files", cars: "Edit car settings" };
+function withAccess(u) {
+  const admin = u.role === "admin";
+  const perms = admin ? Object.keys(PERMS) : (Array.isArray(u.perms) ? u.perms.filter((p) => PERMS[p]) : []);
+  const cars = admin || !Array.isArray(u.cars) ? null : u.cars.map(String);
+  return { id: u.id, name: u.name, email: u.email, role: admin ? "admin" : "member", admin, perms, cars };
+}
+const can = (u, p) => !!u && (u.admin || u.perms.includes(p));
+const carOK = (u, plate) => !u || !u.cars || u.cars.includes(String(plate || ""));
+const deny = (msg = "You don't have access to this.") => Object.assign(new Error(msg), { status: 403 });
+const need = (u, ...ps) => { if (!ps.some((p) => can(u, p))) throw deny(); };
+// Trips without money for people who can't see earnings.
+const tripOut = (u, t) => can(u, "money") ? t : { ...t, total: null, fees: {} };
 const wrap = (fn) => async (req, res) => {
   try {
     req.user = await userOf(req);
@@ -81,7 +100,7 @@ const syncWrap = (fn) => async (req, res) => {
     req.user = { name: "Daily sync" };
     try { return await fn(req, res); } catch (e) { console.error(e); return res.status(400).json({ error: e.message }); }
   }
-  return wrap(fn)(req, res);
+  return wrap(async (req2, res2) => { need(req2.user, "import"); return fn(req2, res2); })(req, res);
 };
 
 /* ---------- money logic ---------- */
@@ -110,9 +129,9 @@ function splitMonth(car, trips, monthRow) {
     toPartner: r2(half + expPartner), expPartner, expMine: r2(exp - expPartner), paid: !!(monthRow && monthRow.paid), paid_on: monthRow && monthRow.paid_on, partner: s.partner || "Partner" };
 }
 
-async function tollView() {
-  const trips = (await db(`SELECT res,guest,plate,start_at,end_at,status,fees FROM hk_trips WHERE plate<>'' AND status IN ('Completed','In-progress') ORDER BY end_at DESC`)).rows.map(tripRow);
-  const tolls = (await db(`SELECT tid,plate,at,location,amount FROM hk_tolls ORDER BY at`)).rows.map((t) => ({ ...t, at: isoLocal(t.at), amount: Number(t.amount) }));
+async function tollView(U) {
+  const trips = (await db(`SELECT res,guest,plate,start_at,end_at,status,fees FROM hk_trips WHERE plate<>'' AND status IN ('Completed','In-progress') ORDER BY end_at DESC`)).rows.map(tripRow).filter((t) => carOK(U, t.plate));
+  const tolls = (await db(`SELECT tid,plate,at,location,amount FROM hk_tolls ORDER BY at`)).rows.map((t) => ({ ...t, at: isoLocal(t.at), amount: Number(t.amount) })).filter((t) => carOK(U, t.plate));
   const bills = (await db(`SELECT res, sum(COALESCE((items->>'tolls')::numeric,0))::float AS billed,
       json_agg(json_build_object('id',id,'invoice_no',invoice_no,'status',status,'tolls',items->>'tolls','sent_on',sent_on) ORDER BY id) AS list
     FROM hk_invoices WHERE ${LIVE} AND COALESCE((items->>'tolls')::numeric,0)>0 GROUP BY res`)).rows;
@@ -155,7 +174,7 @@ app.post("/api/login", async (req, res) => {
     if (!u || hashPw(password || "", u.salt) !== u.hash) return res.status(401).json({ error: "Wrong email or password." });
     const token = crypto.randomBytes(24).toString("hex");
     await db(`INSERT INTO hk_sessions (token,user_id,expires_at) VALUES ($1,$2,now()+interval '60 days')`, [token, u.id]);
-    res.json({ token, user: { name: u.name, email: u.email, role: u.role } });
+    res.json({ token, user: withAccess(u) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // First sign-in: while there are no users, the owner (ADMIN_EMAIL) sets a password in the app.
@@ -169,16 +188,17 @@ app.post("/api/setup", async (req, res) => {
     const u = await createUser(String(name || "Jose").trim() || "Jose", email, password);
     const token = crypto.randomBytes(24).toString("hex");
     await db(`INSERT INTO hk_sessions (token,user_id,expires_at) VALUES ($1,$2,now()+interval '60 days')`, [token, u.id]);
-    res.json({ token, user: u });
+    res.json({ token, user: withAccess(u) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post("/api/logout", wrap(async (req, res) => { await db(`DELETE FROM hk_sessions WHERE token=$1`, [tokenOf(req)]); res.json({ ok: true }); }));
-app.get("/api/me", wrap(async (req, res) => res.json({ user: req.user, ai: !!process.env.ANTHROPIC_API_KEY })));
+app.get("/api/me", wrap(async (req, res) => res.json({ user: req.user, permList: PERMS, ai: !!process.env.ANTHROPIC_API_KEY })));
 
 // Overview: this month per car, tolls owed, upcoming trips needing a welcome message.
 app.get("/api/overview", wrap(async (req, res) => {
-  const cars = (await db(`SELECT * FROM hk_cars WHERE active ORDER BY plate`)).rows;
-  const trips = (await db(`SELECT * FROM hk_trips ORDER BY start_at`)).rows.map(tripRow);
+  const U = req.user; need(U, "overview");
+  const cars = (await db(`SELECT * FROM hk_cars WHERE active ORDER BY plate`)).rows.filter((c) => carOK(U, c.plate));
+  const trips = (await db(`SELECT * FROM hk_trips ORDER BY start_at`)).rows.map(tripRow).filter((t) => carOK(U, t.plate));
   const now = isoLocal(new Date()), month = now.slice(0, 7);
   const perCar = cars.map((c) => {
     const mine = trips.filter((t) => t.plate === c.plate && counted(t));
@@ -186,27 +206,32 @@ app.get("/api/overview", wrap(async (req, res) => {
     return { plate: c.plate, name: c.name, shared: c.shared, month: r2(m.reduce((a, t) => a + t.total, 0)), monthTrips: m.length, ytd: r2(y.reduce((a, t) => a + t.total, 0)), ytdTrips: y.length };
   });
   const upcoming = trips.filter((t) => ["Booked", "In-progress"].includes(t.status) && t.end_at >= now).map((t) => ({ res: t.res, guest: t.guest, plate: t.plate, start_at: t.start_at, end_at: t.end_at, pickup: t.pickup, status: t.status, welcome_sent_at: t.welcome_sent_at }));
-  const tv = await tollView();
+  const tv = await tollView(U);
   const owed = tv.trips.filter((t) => t.owed > 0.004 && !t.inProgress);
   const last = (await db(`SELECT kind, max(at) AS at FROM hk_imports GROUP BY kind`)).rows;
-  res.json({ month, perCar, upcoming, tolls: { owed: r2(owed.reduce((a, t) => a + t.owed, 0)), count: owed.length, soonest: owed.sort((a, b) => a.daysLeft - b.daysLeft)[0] || null }, imports: Object.fromEntries(last.map((l) => [l.kind, l.at])) });
+  const money = can(U, "money");
+  res.json({ month, perCar: perCar.map((c) => money ? c : { ...c, month: null, ytd: null }), upcoming,
+    tolls: can(U, "tolls") ? { owed: r2(owed.reduce((a, t) => a + t.owed, 0)), count: owed.length, soonest: owed.sort((a, b) => a.daysLeft - b.daysLeft)[0] || null } : null, imports: Object.fromEntries(last.map((l) => [l.kind, l.at])) });
 }));
 
 app.get("/api/trips", wrap(async (req, res) => {
-  const rows = (await db(`SELECT * FROM hk_trips ORDER BY start_at DESC`)).rows.map(tripRow);
+  need(req.user, "trips", "invoiceEdit", "messages");
+  const rows = (await db(`SELECT * FROM hk_trips ORDER BY start_at DESC`)).rows.map(tripRow).filter((t) => carOK(req.user, t.plate)).map((t) => tripOut(req.user, t));
   res.json({ trips: rows });
 }));
 app.get("/api/trips/:res", wrap(async (req, res) => {
   const t = (await db(`SELECT * FROM hk_trips WHERE res=$1`, [req.params.res])).rows[0];
-  if (!t) return res.status(404).json({ error: "Trip not found." });
+  const U = req.user; need(U, "trips");
+  if (!t || !carOK(U, t.plate)) return res.status(404).json({ error: "Trip not found." });
   const trip = tripRow(t);
-  const tv = (await tollView()).trips.find((x) => x.res === trip.res) || { tolls: [], amount: 0, billed: 0, owed: 0, bills: [] };
+  const tv = can(U, "tolls") ? ((await tollView(U)).trips.find((x) => x.res === trip.res) || { tolls: [], amount: 0, billed: 0, owed: 0, bills: [] }) : null;
   const kind = W.kindFor(trip.pickup);
   const tpl = (await db(`SELECT body FROM hk_templates WHERE key=$1`, [kind])).rows[0];
-  const invoices = (await db(`SELECT * FROM hk_invoices WHERE res=$1 ORDER BY id`, [trip.res])).rows.map((r) => ({ ...r, total: Number(r.total) }));
-  res.json({ trip, tolls: tv, invoices, items: INVOICE_ITEMS, welcome: { kind, text: W.render(tpl ? tpl.body : W.DEFAULTS[kind], trip) } });
+  const invoices = can(U, "invoices") || can(U, "invoiceEdit") ? (await db(`SELECT * FROM hk_invoices WHERE res=$1 ORDER BY id`, [trip.res])).rows.map((r) => ({ ...r, total: Number(r.total) })) : null;
+  res.json({ trip: tripOut(U, trip), tolls: tv, invoices, items: INVOICE_ITEMS, welcome: can(U, "messages") ? { kind, text: W.render(tpl ? tpl.body : W.DEFAULTS[kind], trip) } : null });
 }));
 app.post("/api/trips/:res/welcome", wrap(async (req, res) => {
+  need(req.user, "messages"); await tripCheck(req.user, req.params.res);
   const sent = !!(req.body && req.body.sent);
   await db(`UPDATE hk_trips SET welcome_sent_at=${sent ? "now()" : "NULL"} WHERE res=$1`, [req.params.res]);
   res.json({ ok: true });
@@ -214,6 +239,7 @@ app.post("/api/trips/:res/welcome", wrap(async (req, res) => {
 
 // Imports. Files come up as base64 so the app needs no upload middleware.
 app.post("/api/import/turo", wrap(async (req, res) => {
+  need(req.user, "import");
   const text = Buffer.from(String(req.body.data || ""), "base64").toString("utf8");
   const trips = parseTuroEarnings(text);
   let changed = 0;
@@ -232,6 +258,7 @@ app.post("/api/import/turo", wrap(async (req, res) => {
 }));
 const PLATE_TAIL = /\s*\(.*\)\s*$/;
 app.post("/api/import/ntta", wrap(async (req, res) => {
+  need(req.user, "import");
   const tolls = await parseNttaXlsx(Buffer.from(String(req.body.data || ""), "base64"));
   let added = 0;
   for (const t of tolls) {
@@ -302,18 +329,25 @@ app.post("/api/sync/ntta", syncWrap(async (req, res) => {
 }));
 app.get("/api/sync/status", wrap(async (req, res) => res.json({ last: (await db(`SELECT kind, max(at) AS at FROM hk_imports GROUP BY kind`)).rows })));
 
-app.get("/api/tolls", wrap(async (req, res) => res.json(await tollView())));
+app.get("/api/tolls", wrap(async (req, res) => { need(req.user, "tolls"); res.json(await tollView(req.user)); }));
+// A trip this person can work on (its car is one of theirs).
+async function tripCheck(U, resId) {
+  const t = (await db(`SELECT plate FROM hk_trips WHERE res=$1`, [String(resId || "")])).rows[0];
+  if (!t || !carOK(U, t.plate)) throw deny("That trip isn't on one of your cars.");
+}
 
 // Invoices sent to guests (recorded here; they are sent in Turo).
 const cleanItems = (items) => { const o = {}; for (const k of Object.keys(INVOICE_ITEMS)) { const v = r2(items && items[k]); if (v) o[k] = v; } return o; };
 app.get("/api/invoices", wrap(async (req, res) => {
+  need(req.user, "invoices", "invoiceEdit");
   const rows = (await db(`SELECT i.*, t.guest, t.plate, t.start_at, t.end_at FROM hk_invoices i LEFT JOIN hk_trips t ON t.res=i.res ORDER BY COALESCE(i.sent_on, i.created_at::date) DESC, i.id DESC`)).rows
-    .map((r) => ({ ...r, total: Number(r.total) }));
+    .filter((r) => carOK(req.user, r.plate)).map((r) => ({ ...r, total: Number(r.total) }));
   res.json({ invoices: rows, items: INVOICE_ITEMS });
 }));
 app.post("/api/invoices", wrap(async (req, res) => {
-  const b = req.body || {};
+  const b = req.body || {}; need(req.user, "invoiceEdit");
   if (!b.res) throw new Error("Pick the trip this invoice is for.");
+  await tripCheck(req.user, b.res);
   const items = cleanItems(b.items), total = r2(Object.values(items).reduce((a, v) => a + v, 0));
   if (!(total > 0)) throw new Error("Enter at least one amount.");
   const r = await db(`INSERT INTO hk_invoices (res,invoice_no,sent_on,status,items,total,paid_on,note,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
@@ -321,18 +355,21 @@ app.post("/api/invoices", wrap(async (req, res) => {
   res.json({ id: r.rows[0].id });
 }));
 app.put("/api/invoices/:id", wrap(async (req, res) => {
-  const b = req.body || {}; const items = cleanItems(b.items), total = r2(Object.values(items).reduce((a, v) => a + v, 0));
+  const b = req.body || {}; need(req.user, "invoiceEdit"); await invCheck(req.user, req.params.id); await tripCheck(req.user, b.res);
+  const items = cleanItems(b.items), total = r2(Object.values(items).reduce((a, v) => a + v, 0));
   if (!(total > 0)) throw new Error("Enter at least one amount.");
   await db(`UPDATE hk_invoices SET res=$2, invoice_no=$3, sent_on=$4, status=$5, items=$6, total=$7, paid_on=$8, note=$9 WHERE id=$1`,
     [Number(req.params.id), String(b.res), b.invoice_no || null, b.sent_on || null, b.status || "open", JSON.stringify(items), total, b.status === "paid" ? (b.paid_on || null) : null, b.note || null]);
   res.json({ ok: true });
 }));
-app.delete("/api/invoices/:id", wrap(async (req, res) => { await db(`DELETE FROM hk_invoices WHERE id=$1`, [Number(req.params.id)]); res.json({ ok: true }); }));
+async function invCheck(U, id) { const i = (await db(`SELECT res FROM hk_invoices WHERE id=$1`, [Number(id)])).rows[0]; if (!i) throw new Error("Invoice not found."); await tripCheck(U, i.res); }
+app.delete("/api/invoices/:id", wrap(async (req, res) => { need(req.user, "invoiceEdit"); await invCheck(req.user, req.params.id); await db(`DELETE FROM hk_invoices WHERE id=$1`, [Number(req.params.id)]); res.json({ ok: true }); }));
 
 // Earnings per car per month (trips count in the month they end).
 app.get("/api/earnings", wrap(async (req, res) => {
-  const cars = (await db(`SELECT plate,name,shared FROM hk_cars WHERE active ORDER BY plate`)).rows;
-  const trips = (await db(`SELECT * FROM hk_trips`)).rows.map(tripRow).filter(counted);
+  need(req.user, "money");
+  const cars = (await db(`SELECT plate,name,shared FROM hk_cars WHERE active ORDER BY plate`)).rows.filter((c) => carOK(req.user, c.plate));
+  const trips = (await db(`SELECT * FROM hk_trips`)).rows.map(tripRow).filter(counted).filter((t) => carOK(req.user, t.plate));
   const months = {};
   for (const t of trips) {
     const m = monthOf(t.end_at); months[m] ||= {};
@@ -345,14 +382,16 @@ app.get("/api/earnings", wrap(async (req, res) => {
 
 // Shared-car split.
 app.get("/api/split/:plate", wrap(async (req, res) => {
+  need(req.user, "shared");
   const car = (await db(`SELECT * FROM hk_cars WHERE plate=$1`, [req.params.plate])).rows[0];
-  if (!car) return res.status(404).json({ error: "Car not found." });
+  if (!car || !carOK(req.user, car.plate)) return res.status(404).json({ error: "Car not found." });
   const trips = (await db(`SELECT * FROM hk_trips WHERE plate=$1`, [car.plate])).rows.map(tripRow).filter(counted);
   const mrows = Object.fromEntries((await db(`SELECT * FROM hk_split_months WHERE plate=$1`, [car.plate])).rows.map((r) => [r.month, r]));
   const ms = [...new Set([...trips.map((t) => monthOf(t.end_at)), ...Object.keys(mrows)])].sort().reverse();
   res.json({ car, months: ms.map((m) => ({ month: m, ...splitMonth(car, trips.filter((t) => monthOf(t.end_at) === m).sort((a, b) => a.end_at < b.end_at ? -1 : 1), mrows[m]) })) });
 }));
 app.put("/api/split/:plate/:month", wrap(async (req, res) => {
+  need(req.user, "shared"); if (!carOK(req.user, req.params.plate)) throw deny();
   const { expenses, paid, note } = req.body || {};
   await db(`INSERT INTO hk_split_months (plate,month,expenses,paid,paid_on,note) VALUES ($1,$2,$3,$4,CASE WHEN $4 THEN CURRENT_DATE END,$5)
     ON CONFLICT (plate,month) DO UPDATE SET expenses=COALESCE($3,hk_split_months.expenses), paid=COALESCE($4,hk_split_months.paid),
@@ -361,31 +400,38 @@ app.put("/api/split/:plate/:month", wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 app.put("/api/cars/:plate", wrap(async (req, res) => {
+  need(req.user, "cars"); if (!carOK(req.user, req.params.plate)) throw deny();
   const { name, shared, settings, active } = req.body || {};
   await db(`UPDATE hk_cars SET name=COALESCE($2,name), shared=COALESCE($3,shared), settings=COALESCE($4,settings), active=COALESCE($5,active) WHERE plate=$1`,
     [req.params.plate, name ?? null, typeof shared === "boolean" ? shared : null, settings ? JSON.stringify(settings) : null, typeof active === "boolean" ? active : null]);
   res.json({ ok: true });
 }));
-app.get("/api/cars", wrap(async (req, res) => res.json({ cars: (await db(`SELECT * FROM hk_cars ORDER BY plate`)).rows })));
+app.get("/api/cars", wrap(async (req, res) => {
+  const cars = (await db(`SELECT * FROM hk_cars ORDER BY plate`)).rows.filter((c) => carOK(req.user, c.plate) || req.user.admin);
+  res.json({ cars: can(req.user, "shared") || can(req.user, "cars") ? cars : cars.map(({ settings, ...c }) => c) });
+}));
 
 // Templates (welcome messages + saved replies).
-app.get("/api/templates", wrap(async (req, res) => res.json({ templates: (await db(`SELECT * FROM hk_templates ORDER BY kind DESC, title`)).rows })));
+app.get("/api/templates", wrap(async (req, res) => need(req.user, "messages") || res.json({ templates: (await db(`SELECT * FROM hk_templates ORDER BY kind DESC, title`)).rows })));
 app.put("/api/templates/:key", wrap(async (req, res) => {
-  const { title, body, kind } = req.body || {};
+  need(req.user, "messages"); const { title, body, kind } = req.body || {};
   if (!String(title || "").trim() || !String(body || "").trim()) throw new Error("A template needs a name and text.");
   await db(`INSERT INTO hk_templates (key,title,body,kind,updated_at) VALUES ($1,$2,$3,$4,now()) ON CONFLICT (key) DO UPDATE SET title=$2, body=$3, updated_at=now()`, [req.params.key, title.trim(), body, kind || "reply"]);
   res.json({ ok: true });
 }));
 app.delete("/api/templates/:key", wrap(async (req, res) => {
+  need(req.user, "messages");
   if (/^welcome_/.test(req.params.key)) throw new Error("The welcome templates can be edited but not deleted.");
   await db(`DELETE FROM hk_templates WHERE key=$1`, [req.params.key]); res.json({ ok: true });
 }));
 
 // Claude-drafted guest reply, in Jose's voice, using the trip and his saved replies. Drafts only — nothing is sent.
 app.post("/api/ai/draft", wrap(async (req, res) => {
+  need(req.user, "messages");
   if (!process.env.ANTHROPIC_API_KEY) throw new Error("AI replies are off: ANTHROPIC_API_KEY isn't set.");
   const { res: resId, message } = req.body || {};
   if (!String(message || "").trim()) throw new Error("Paste the guest's message first.");
+  if (resId) await tripCheck(req.user, resId);
   const t = resId ? (await db(`SELECT * FROM hk_trips WHERE res=$1`, [resId])).rows[0] : null;
   const tpl = (await db(`SELECT title,body FROM hk_templates`)).rows;
   const Anthropic = require("@anthropic-ai/sdk");
@@ -400,8 +446,56 @@ Jose's saved messages, for wording and facts:\n${tpl.map((x) => `### ${x.title}\
 }));
 
 // Users.
-app.get("/api/users", wrap(async (req, res) => res.json({ users: (await db(`SELECT id,name,email,role,created_at FROM hk_users ORDER BY id`)).rows })));
-app.post("/api/users", wrap(async (req, res) => { const { name, email, password } = req.body || {}; res.json({ user: await createUser(name, email, password) }); }));
+const adminOnly = (U) => { if (!U.admin) throw deny("Only an admin can manage people."); };
+const cleanPerms = (p) => Array.isArray(p) ? [...new Set(p.filter((x) => PERMS[x]))] : [];
+const cleanCars = (c) => Array.isArray(c) ? [...new Set(c.map(String))] : null;
+const emailOK = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(e || "").trim());
+async function adminsLeft(exceptId) { return (await db(`SELECT count(*)::int AS n FROM hk_users WHERE role='admin' AND id<>$1`, [exceptId])).rows[0].n; }
+app.get("/api/users", wrap(async (req, res) => {
+  adminOnly(req.user);
+  res.json({ users: (await db(`SELECT id,name,email,role,perms,cars,created_at FROM hk_users ORDER BY id`)).rows.map((u) => ({ ...withAccess(u), created_at: u.created_at })), permList: PERMS });
+}));
+app.post("/api/users", wrap(async (req, res) => {
+  adminOnly(req.user);
+  const { name, email, password, role, perms, cars } = req.body || {};
+  if (!String(name || "").trim()) throw new Error("Enter a name.");
+  if (!emailOK(email)) throw new Error("Enter a valid email.");
+  if ((await db(`SELECT 1 FROM hk_users WHERE email=lower($1)`, [String(email).trim()])).rows.length) throw new Error("Someone already uses that email.");
+  const u = await createUser(String(name).trim(), String(email).trim(), password, role === "admin" ? "admin" : "member");
+  await db(`UPDATE hk_users SET perms=$2, cars=$3 WHERE id=$1`, [u.id, JSON.stringify(cleanPerms(perms)), cars == null ? null : JSON.stringify(cleanCars(cars))]);
+  res.json({ ok: true, id: u.id });
+}));
+app.put("/api/users/:id", wrap(async (req, res) => {
+  adminOnly(req.user);
+  const id = Number(req.params.id), b = req.body || {};
+  const u = (await db(`SELECT * FROM hk_users WHERE id=$1`, [id])).rows[0];
+  if (!u) throw new Error("That person isn't here anymore.");
+  if (!String(b.name || "").trim()) throw new Error("Enter a name.");
+  if (!emailOK(b.email)) throw new Error("Enter a valid email.");
+  if ((await db(`SELECT 1 FROM hk_users WHERE email=lower($1) AND id<>$2`, [String(b.email).trim(), id])).rows.length) throw new Error("Someone else already uses that email.");
+  const role = b.role === "admin" ? "admin" : "member";
+  if (u.role === "admin" && role !== "admin" && !(await adminsLeft(id))) throw new Error("Keep at least one admin.");
+  await db(`UPDATE hk_users SET name=$2, email=lower($3), role=$4, perms=$5, cars=$6 WHERE id=$1`,
+    [id, String(b.name).trim(), String(b.email).trim(), role, JSON.stringify(cleanPerms(b.perms)), b.cars == null ? null : JSON.stringify(cleanCars(b.cars))]);
+  if (b.password) {
+    if (String(b.password).length < 8) throw new Error("Password must be at least 8 characters.");
+    const salt = crypto.randomBytes(16).toString("hex");
+    await db(`UPDATE hk_users SET salt=$2, hash=$3 WHERE id=$1`, [id, salt, hashPw(b.password, salt)]);
+    if (id !== req.user.id) await db(`DELETE FROM hk_sessions WHERE user_id=$1`, [id]);
+  }
+  res.json({ ok: true });
+}));
+app.delete("/api/users/:id", wrap(async (req, res) => {
+  adminOnly(req.user);
+  const id = Number(req.params.id);
+  if (id === req.user.id) throw new Error("You can't remove yourself.");
+  const u = (await db(`SELECT role FROM hk_users WHERE id=$1`, [id])).rows[0];
+  if (!u) return res.json({ ok: true });
+  if (u.role === "admin" && !(await adminsLeft(id))) throw new Error("Keep at least one admin.");
+  await db(`DELETE FROM hk_sessions WHERE user_id=$1`, [id]);
+  await db(`DELETE FROM hk_users WHERE id=$1`, [id]);
+  res.json({ ok: true });
+}));
 app.post("/api/me/password", wrap(async (req, res) => {
   const { password } = req.body || {};
   if (String(password || "").length < 8) throw new Error("Password must be at least 8 characters.");
