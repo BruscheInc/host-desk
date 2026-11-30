@@ -1,0 +1,17 @@
+{
+  "name": "host-desk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Host Desk — Jose's Turo hosting desk: trips, earnings per car, tolls to invoice, welcome messages, shared-car split.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.30.1",
+    "exceljs": "^4.4.0",
+    "express": "^4.19.2",
+    "pg": "^8.13.1"
+  }
+}
