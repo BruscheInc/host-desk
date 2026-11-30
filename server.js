@@ -16,7 +16,7 @@ const W = require("./lib/welcome");
 
 const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: /railway\.internal|localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) || process.env.PGSSLMODE === "disable" ? false : { rejectUnauthorized: false } }) : null;
 const db = (q, p) => { if (!pool) throw new Error("DATABASE_URL is not set."); return pool.query(q, p); };
-const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const r2 = (n) => { if (typeof n === "string") { const neg = /^\s*\(|^\s*-/.test(n); n = (neg ? -1 : 1) * Number(n.replace(/[^0-9.]/g, "")); } return Math.round((Number(n) || 0) * 100) / 100; };
 const TOLL_DEADLINE_DAYS = 90;
 
 async function migrate() {
@@ -31,6 +31,9 @@ async function migrate() {
   await db(`CREATE TABLE IF NOT EXISTS hk_invoices (id SERIAL PRIMARY KEY, res TEXT NOT NULL, invoice_no TEXT, sent_on DATE, status TEXT NOT NULL DEFAULT 'open',
     items JSONB NOT NULL DEFAULT '{}', total NUMERIC(10,2) NOT NULL DEFAULT 0, paid_on DATE, note TEXT, created_by TEXT, created_at TIMESTAMPTZ DEFAULT now())`);
   await db(`CREATE INDEX IF NOT EXISTS hk_invoices_res ON hk_invoices (res)`);
+  await db(`CREATE UNIQUE INDEX IF NOT EXISTS hk_invoices_no ON hk_invoices (invoice_no) WHERE invoice_no IS NOT NULL`);
+  await db(`ALTER TABLE hk_invoices ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'`);
+  await db(`ALTER TABLE hk_trips ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ`);
   await db(`CREATE TABLE IF NOT EXISTS hk_templates (key TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'reply', updated_at TIMESTAMPTZ DEFAULT now())`);
   await db(`CREATE TABLE IF NOT EXISTS hk_split_months (plate TEXT NOT NULL, month TEXT NOT NULL, expenses JSONB, paid BOOLEAN NOT NULL DEFAULT false, paid_on DATE, note TEXT, PRIMARY KEY (plate, month))`);
   await db(`CREATE TABLE IF NOT EXISTS hk_imports (id SERIAL PRIMARY KEY, kind TEXT, filename TEXT, rows INT, changed INT, by_user TEXT, at TIMESTAMPTZ DEFAULT now())`);
@@ -216,6 +219,55 @@ app.post("/api/import/ntta", wrap(async (req, res) => {
   await db(`INSERT INTO hk_imports (kind,filename,rows,changed,by_user) VALUES ('ntta',$1,$2,$3,$4)`, [req.body.filename || "", tolls.length, added, req.user.name]);
   res.json({ rows: tolls.length, added });
 }));
+
+// Daily sync from Turo and NTTA, read in Jose's own browser by the scheduled run and posted here while he's signed in.
+// Trips: adds new ones and updates status, times, place and total. The fee breakdown stays as the monthly CSV set it.
+const ITEM_MAP = [[/on-trip charg/i, "evOn"], [/post-trip (re)?charg/i, "evPost"], [/toll/i, "tolls"], [/airport/i, "airportFee"], [/additional distance|excess/i, "excess"], [/clean/i, "cleaning"], [/late/i, "late"]];
+const itemKey = (label) => (ITEM_MAP.find(([re]) => re.test(label)) || [null, "other"])[1];
+app.post("/api/sync/turo", wrap(async (req, res) => {
+  const trips = Array.isArray(req.body && req.body.trips) ? req.body.trips : [];
+  let added = 0, updated = 0, inv = 0;
+  for (const t of trips) {
+    const resId = String(t.res || "").trim(); if (!/^\d+$/.test(resId)) continue;
+    const r = await db(`INSERT INTO hk_trips (res,guest,plate,vehicle,start_at,end_at,pickup,ret,status,total,fees,synced_at,updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,'{}',now(),now())
+      ON CONFLICT (res) DO UPDATE SET guest=COALESCE(NULLIF(hk_trips.guest,''),EXCLUDED.guest), plate=COALESCE(NULLIF(hk_trips.plate,''),EXCLUDED.plate),
+        start_at=COALESCE(EXCLUDED.start_at,hk_trips.start_at), end_at=COALESCE(EXCLUDED.end_at,hk_trips.end_at), pickup=COALESCE(NULLIF(EXCLUDED.pickup,''),hk_trips.pickup),
+        status=COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status), total=COALESCE(EXCLUDED.total,hk_trips.total), synced_at=now(),
+        updated_at=CASE WHEN (hk_trips.status,hk_trips.start_at,hk_trips.end_at,hk_trips.total) IS DISTINCT FROM (COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status),COALESCE(EXCLUDED.start_at,hk_trips.start_at),COALESCE(EXCLUDED.end_at,hk_trips.end_at),COALESCE(EXCLUDED.total,hk_trips.total)) THEN now() ELSE hk_trips.updated_at END
+      RETURNING (xmax = 0) AS inserted`,
+      [resId, t.guest || "", t.plate || "", t.vehicle || "", t.start || null, t.end || null, t.pickup || "", t.status || "", t.total == null || t.total === "" ? null : r2(t.total)]);
+    r.rows[0].inserted ? added++ : updated++;
+    for (const i of Array.isArray(t.invoices) ? t.invoices : []) {
+      const no = String(i.invoice_no || "").replace(/\D/g, ""); if (!no) continue;
+      const items = {}; for (const it of i.items || []) { const k = itemKey(it.label); items[k] = r2((items[k] || 0) + r2(it.amount)); }
+      const total = r2(i.total || Object.values(items).reduce((a, v) => a + v, 0));
+      if (!Object.keys(items).length && total) items.other = total;
+      const status = /paid|resolved/i.test(i.status || "") ? "paid" : /declin/i.test(i.status || "") ? "declined" : /cancel/i.test(i.status || "") ? "canceled" : "open";
+      await db(`INSERT INTO hk_invoices (res,invoice_no,sent_on,status,items,total,paid_on,note,created_by,source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Daily sync','turo')
+        ON CONFLICT (invoice_no) WHERE invoice_no IS NOT NULL DO UPDATE SET status=EXCLUDED.status, items=CASE WHEN EXCLUDED.items='{}'::jsonb THEN hk_invoices.items ELSE EXCLUDED.items END,
+          total=EXCLUDED.total, paid_on=COALESCE(EXCLUDED.paid_on,hk_invoices.paid_on), sent_on=COALESCE(hk_invoices.sent_on,EXCLUDED.sent_on)`,
+        [resId, no, i.sent_on || null, status, JSON.stringify(items), total, i.paid_on || null, i.label || null]);
+      inv++;
+    }
+  }
+  await db(`INSERT INTO hk_imports (kind,filename,rows,changed,by_user) VALUES ('turo-sync','daily sync',$1,$2,$3)`, [trips.length, added, req.user.name]);
+  res.json({ trips: trips.length, added, updated, invoices: inv });
+}));
+// Tolls read from the NTTA website (same fields as the XLSX export).
+app.post("/api/sync/ntta", wrap(async (req, res) => {
+  const tolls = Array.isArray(req.body && req.body.tolls) ? req.body.tolls : [];
+  let added = 0;
+  for (const t of tolls) {
+    if (!t.tid || !t.at) continue;
+    const r = await db(`INSERT INTO hk_tolls (tid,plate,at,location,amount,posted) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (tid) DO NOTHING`,
+      [String(t.tid), String(t.plate || "").replace(/^[A-Z]{2}\s*-\s*/, ""), t.at, t.location || "", Math.abs(r2(t.amount)), t.posted || null]);
+    added += r.rowCount;
+  }
+  await db(`INSERT INTO hk_imports (kind,filename,rows,changed,by_user) VALUES ('ntta-sync','daily sync',$1,$2,$3)`, [tolls.length, added, req.user.name]);
+  res.json({ tolls: tolls.length, added });
+}));
+app.get("/api/sync/status", wrap(async (req, res) => res.json({ last: (await db(`SELECT kind, max(at) AS at FROM hk_imports GROUP BY kind`)).rows })));
 
 app.get("/api/tolls", wrap(async (req, res) => res.json(await tollView())));
 

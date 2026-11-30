@@ -151,7 +151,7 @@ async function vOverview() {
     <div class="card section"><h2>Upcoming and current trips</h2>
       ${o.upcoming.length ? `<div class="tbl" style="box-shadow:none"><table class="cards"><thead><tr><th>Guest</th><th>Car</th><th>Starts</th><th class="hide-sm">Ends</th><th>Status</th><th>Welcome</th></tr></thead><tbody>${o.upcoming.map((t) => `<tr class="click" data-trip="${esc(t.res)}"><td><b>${esc(t.guest)}</b></td><td>${esc(t.plate)}</td><td>${esc(fDT(t.start_at))}</td><td class="hide-sm">${esc(fDT(t.end_at))}</td><td>${statusPill(t.status)}</td><td>${t.welcome_sent_at ? '<span class="pill green">Sent</span>' : '<span class="pill amber">Not sent</span>'}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No upcoming trips. Import the latest Turo export to update.</p>'}
     </div>
-    <p class="muted small section">Last Turo import: ${o.imports.turo ? esc(new Date(o.imports.turo).toLocaleString()) : "never"} · Last NTTA import: ${o.imports.ntta ? esc(new Date(o.imports.ntta).toLocaleString()) : "never"}</p>`;
+    <p class="muted small section">Daily Turo sync: ${o.imports["turo-sync"] ? esc(new Date(o.imports["turo-sync"]).toLocaleString()) : "not yet"} · Daily NTTA sync: ${o.imports["ntta-sync"] ? esc(new Date(o.imports["ntta-sync"]).toLocaleString()) : "not yet"} · Last monthly CSV: ${o.imports.turo ? esc(new Date(o.imports.turo).toLocaleString()) : "never"}</p>`;
 }
 document.addEventListener("click", (e) => { const r = e.target.closest("[data-trip]"); if (r) openTrip(r.dataset.trip); });
 
