@@ -18,7 +18,16 @@ const EV_HINT = { evOn: "Supercharging the guest used during the trip, paid back
 
 let TOKEN = ""; try { TOKEN = localStorage.getItem("hd_token") || ""; } catch (e) {}
 let ME = null, CACHE = {};
+const GETS = new Map();
 async function api(path, opts = {}) {
+  const m = opts.method || "GET";
+  if (m !== "GET") GETS.clear();
+  else if (opts.fresh !== true && GETS.has(path)) { const c = GETS.get(path); if (Date.now() - c.t < 15000) return c.v; }
+  const v = await apiRaw(path, opts);
+  if (m === "GET") GETS.set(path, { t: Date.now(), v });
+  return v;
+}
+async function apiRaw(path, opts = {}) {
   const r = await fetch(path, { method: opts.method || "GET", headers: { "Content-Type": "application/json", Authorization: "Bearer " + TOKEN }, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && !/^\/api\/(login|setup)/.test(path)) { showLogin(); throw new Error(j.error || "Please sign in."); }
@@ -31,10 +40,13 @@ function download(name, rows) {
   const csv = rows.map((r) => r.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
-function openModal(title, html) { $("mTitle").textContent = title; $("mBody").innerHTML = html; $("modal").hidden = false; }
-function closeModal() { $("modal").hidden = true; }
-function openDrawer(title, html) { $("dTitle").textContent = title; $("dBody").innerHTML = html; $("drawer").hidden = false; }
-function closeDrawer() { $("drawer").hidden = true; }
+const lock = () => document.body.classList.toggle("locked", !$("modal").hidden || !$("drawer").hidden || !$("moreSheet").hidden);
+function openModal(title, html) { $("mTitle").textContent = title; $("mBody").innerHTML = html; $("modal").hidden = false; lock(); }
+function closeModal() { $("modal").hidden = true; lock(); }
+function openDrawer(title, html) { $("dTitle").textContent = title; $("dBody").innerHTML = html; if ($("drawer").hidden) $("drawer").querySelector(".drawer-card").scrollTop = 0; $("drawer").hidden = false; lock(); }
+function closeDrawer() { $("drawer").hidden = true; lock(); }
+$("moreBtn").addEventListener("click", () => { $("moreSheet").hidden = false; lock(); });
+$("moreSheet").addEventListener("click", () => { $("moreSheet").hidden = true; lock(); });
 document.addEventListener("click", (e) => {
   if (e.target.closest("[data-close]") || e.target === $("modal")) closeModal();
   if (e.target.closest("#drawer [data-close]") || e.target === $("drawer")) closeDrawer();
@@ -56,6 +68,7 @@ $("loginForm").addEventListener("submit", async (e) => {
   try { const r = await api(SETUP ? "/api/setup" : "/api/login", { method: "POST", body: { name: $("lName").value, email: $("lEmail").value, password: $("lPass").value } }); TOKEN = r.token; try { localStorage.setItem("hd_token", TOKEN); } catch (x) {} boot(); }
   catch (err) { $("lErr").textContent = err.message; }
 });
+$("logout2").addEventListener("click", () => $("logout").click());
 $("logout").addEventListener("click", async () => { try { await api("/api/logout", { method: "POST" }); } catch (e) {} TOKEN = ""; try { localStorage.removeItem("hd_token"); } catch (x) {} showLogin(); });
 
 async function boot() {
@@ -71,10 +84,24 @@ async function route() {
   const r = (location.hash || "#overview").slice(1).split("-")[0];
   const [title, fn] = ROUTES[r] || ROUTES.overview;
   $("pageTitle").textContent = title; document.title = title + " · Host Desk";
-  document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.r === (ROUTES[r] ? r : "overview")));
-  $("view").innerHTML = '<p class="muted">Loading…</p>';
-  try { await fn(); } catch (e) { $("view").innerHTML = `<div class="note">${esc(e.message)}</div>`; }
+  const cur = ROUTES[r] ? r : "overview", more = ["earnings", "shared", "messages", "settings"].includes(cur);
+  document.querySelectorAll("#nav a,.tabbar a,.sheet-card a").forEach((a) => a.classList.toggle("on", a.dataset.r === cur));
+  $("moreBtn").classList.toggle("on", more);
+  const changed = route.last !== cur; route.last = cur;
+  const v = $("view"); const t = setTimeout(() => v.classList.add("busy"), 150);
+  try { await fn(); } catch (e) { v.innerHTML = `<div class="note">${esc(e.message)}</div>`; }
+  clearTimeout(t); v.classList.remove("busy");
+  if (changed) window.scrollTo(0, 0);
 }
+// Phone card view: each cell gets its column name as a label; the first cell is the card title.
+function labelTables(root = document) {
+  root.querySelectorAll("table.cards").forEach((tb) => {
+    const H = [...tb.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    tb.querySelectorAll("tbody tr").forEach((tr) => [...tr.children].forEach((td, i) => { if (!td.dataset.l) td.dataset.l = H[i] || ""; if (i === 0) td.classList.add("first"); }));
+  });
+}
+let labelQueued = false;
+new MutationObserver(() => { if (labelQueued) return; labelQueued = true; requestAnimationFrame(() => { labelQueued = false; labelTables(); }); }).observe($("view"), { childList: true, subtree: true });
 
 /* ---------- import ---------- */
 $("importBtn").addEventListener("click", openImport);
@@ -122,7 +149,7 @@ async function vOverview() {
       </div>
     </div>
     <div class="card section"><h2>Upcoming and current trips</h2>
-      ${o.upcoming.length ? `<div class="tbl" style="box-shadow:none"><table><thead><tr><th>Guest</th><th>Car</th><th>Starts</th><th class="hide-sm">Ends</th><th>Status</th><th>Welcome</th></tr></thead><tbody>${o.upcoming.map((t) => `<tr class="click" data-trip="${esc(t.res)}"><td><b>${esc(t.guest)}</b></td><td>${esc(t.plate)}</td><td>${esc(fDT(t.start_at))}</td><td class="hide-sm">${esc(fDT(t.end_at))}</td><td>${statusPill(t.status)}</td><td>${t.welcome_sent_at ? '<span class="pill green">Sent</span>' : '<span class="pill amber">Not sent</span>'}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No upcoming trips. Import the latest Turo export to update.</p>'}
+      ${o.upcoming.length ? `<div class="tbl" style="box-shadow:none"><table class="cards"><thead><tr><th>Guest</th><th>Car</th><th>Starts</th><th class="hide-sm">Ends</th><th>Status</th><th>Welcome</th></tr></thead><tbody>${o.upcoming.map((t) => `<tr class="click" data-trip="${esc(t.res)}"><td><b>${esc(t.guest)}</b></td><td>${esc(t.plate)}</td><td>${esc(fDT(t.start_at))}</td><td class="hide-sm">${esc(fDT(t.end_at))}</td><td>${statusPill(t.status)}</td><td>${t.welcome_sent_at ? '<span class="pill green">Sent</span>' : '<span class="pill amber">Not sent</span>'}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No upcoming trips. Import the latest Turo export to update.</p>'}
     </div>
     <p class="muted small section">Last Turo import: ${o.imports.turo ? esc(new Date(o.imports.turo).toLocaleString()) : "never"} · Last NTTA import: ${o.imports.ntta ? esc(new Date(o.imports.ntta).toLocaleString()) : "never"}</p>`;
 }
@@ -137,12 +164,12 @@ async function vTrips() {
       <select id="tCar"><option value="">All cars</option>${plates.map((p) => `<option>${esc(p)}</option>`).join("")}</select>
       <select id="tSt"><option value="">All statuses</option><option>Booked</option><option>In-progress</option><option>Completed</option><option value="cancel">Cancelled</option></select></div>
     <div class="legend"><span class="pill tag-evon">On-trip EV charging</span><span class="pill tag-evpost">Post-trip EV charging</span><span class="pill tag-toll">Tolls</span><span class="muted small">are shown apart from the trip price on every trip.</span></div>
-    <div class="tbl"><table><thead><tr><th>Guest</th><th>Car</th><th>Trip</th><th>Status</th><th class="num">Trip earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num hide-sm">Tolls</th><th class="num">Total earnings</th></tr></thead><tbody id="tBody"></tbody></table></div>`;
+    <div class="tbl"><table class="cards"><thead><tr><th>Guest</th><th>Car</th><th>Trip</th><th>Status</th><th class="num">Trip earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num hide-sm">Tolls</th><th class="num">Total earnings</th></tr></thead><tbody id="tBody"></tbody></table></div>`;
   const draw = () => {
     const q = $("tQ").value.trim().toLowerCase(), car = $("tCar").value, st = $("tSt").value;
     const L = trips.filter((t) => (!q || (t.guest + " " + t.res).toLowerCase().includes(q)) && (!car || t.plate === car) && (!st || (st === "cancel" ? /cancel/i.test(t.status) : t.status === st)));
     $("tBody").innerHTML = L.length ? L.map((t) => { const f = t.fees || {}; const base = r2(t.total - (f.evOn || 0) - (f.evPost || 0) - (f.tolls || 0));
-      return `<tr class="click" data-trip="${esc(t.res)}"><td><b>${esc(t.guest)}</b><div class="muted small">#${esc(t.res)}</div></td><td>${esc(t.plate)}</td><td class="small">${esc(fDate(t.start_at))} –<br>${esc(fDate(t.end_at))}</td><td>${statusPill(t.status)}</td>
+      return `<tr class="click" data-trip="${esc(t.res)}"><td><b>${esc(t.guest)}</b><div class="muted small">${esc(t.plate)} · #${esc(t.res)}</div></td><td class="hide-sm">${esc(t.plate)}</td><td class="small">${esc(fDate(t.start_at))} –<br>${esc(fDate(t.end_at))}</td><td>${statusPill(t.status)}</td>
       <td class="num">${money(base)}</td><td class="num ${f.evOn ? "ev-on" : "muted"}">${money(f.evOn)}</td><td class="num ${f.evPost ? "ev-post" : "muted"}">${money(f.evPost)}</td><td class="num hide-sm ${f.tolls ? "toll-c" : "muted"}">${money(f.tolls)}</td><td class="num"><b>${money(t.total)}</b></td></tr>`; }).join("")
       : `<tr><td colspan="9" class="empty">${trips.length ? "No trips match." : "No trips yet. Click Import files and add your Turo earnings export."}</td></tr>`;
   };
@@ -223,8 +250,8 @@ async function vTolls() {
   const row = (t) => `<tr><td><b class="click" data-trip="${esc(t.res)}" style="cursor:pointer">${esc(t.guest)}</b><div class="muted small">${esc(t.plate)} · ${esc(fDate(t.start_at))} – ${esc(fDate(t.end_at))}</div></td>
     <td class="num">${t.tolls.length}</td><td class="num toll-c">${money(t.amount)}</td><td class="num">${money(t.billed)}</td><td class="num"><b>${money(t.owed)}</b></td>
     <td>${t.inProgress ? '<span class="pill teal">Trip in progress</span>' : t.owed > 0.004 ? `<span class="pill ${t.daysLeft <= 14 ? "red" : t.daysLeft <= 30 ? "amber" : ""}">${esc(fDate(t.deadline))} · ${t.daysLeft}d</span>` : t.owed < -0.004 && t.amount > 0 ? `<span class="pill red">Billed ${money(-t.owed)} too much</span>` : t.amount === 0 ? '<span class="pill green">Invoiced · not on TollTag</span>' : '<span class="pill green">Invoiced</span>'}</td>
-    <td><div class="row-flex" style="flex-wrap:nowrap">${t.owed > 0.004 && !t.inProgress ? `<button class="btn sm primary" type="button" data-bill="${esc(t.res)}">Record invoice</button>` : ""}<button class="btn sm" type="button" data-copyb="${esc(t.res)}">Copy list</button><button class="btn sm" type="button" data-csv="${esc(t.res)}">CSV</button></div></td></tr>`;
-  const table = (L, empty) => L.length ? `<div class="tbl"><table><thead><tr><th>Guest</th><th class="num">Tolls</th><th class="num">Amount</th><th class="num">Invoiced</th><th class="num">To invoice</th><th>Invoice by</th><th></th></tr></thead><tbody>${L.map(row).join("")}</tbody></table></div>` : `<p class="muted">${empty}</p>`;
+    <td class="full"><div class="row-flex">${t.owed > 0.004 && !t.inProgress ? `<button class="btn sm primary" type="button" data-bill="${esc(t.res)}">Record invoice</button>` : ""}<button class="btn sm" type="button" data-copyb="${esc(t.res)}">Copy list</button><button class="btn sm" type="button" data-csv="${esc(t.res)}">CSV</button></div></td></tr>`;
+  const table = (L, empty) => L.length ? `<div class="tbl"><table class="cards"><thead><tr><th>Guest</th><th class="num">Tolls</th><th class="num">Amount</th><th class="num">Invoiced</th><th class="num">To invoice</th><th>Invoice by</th><th></th></tr></thead><tbody>${L.map(row).join("")}</tbody></table></div>` : `<p class="muted">${empty}</p>`;
   $("view").innerHTML = `
     <div class="grid cols-4"><div class="card kpi accent"><div class="lbl">To invoice</div><div class="val">${money(owed.reduce((a, t) => a + t.owed, 0))}</div><div class="sub">${owed.length} finished trips</div></div>
       <div class="card kpi"><div class="lbl">Trips in progress</div><div class="val">${money(prog.reduce((a, t) => a + t.amount, 0))}</div><div class="sub">Bill after they end</div></div>
@@ -235,7 +262,7 @@ async function vTolls() {
     <h2 class="section" style="font-size:17px;margin-bottom:10px">To invoice</h2>${table(owed, "Nothing to invoice. 🎉".replace(" 🎉", ""))}
     ${prog.length ? `<h2 class="section" style="font-size:17px;margin-bottom:10px">Trips in progress</h2>${table(prog, "")}` : ""}
     <details class="section"><summary>Already invoiced (${done.length})</summary>${table(done, "None yet.")}</details>
-    <details class="section"><summary>Tolls not during any trip (${d.outside.length} · ${money(outsideSum)})</summary>${d.outside.length ? `<div class="tbl"><table><thead><tr><th>When</th><th>Plate</th><th>Location</th><th class="num">Amount</th></tr></thead><tbody>${d.outside.slice().reverse().map((x) => `<tr><td class="small">${esc(fDT(x.at))}</td><td>${esc(x.plate)}</td><td class="small">${esc(x.location)}</td><td class="num">${money(x.amount)}</td></tr>`).join("")}</tbody></table></div>` : ""}</details>`;
+    <details class="section"><summary>Tolls not during any trip (${d.outside.length} · ${money(outsideSum)})</summary>${d.outside.length ? `<div class="tbl"><table class="cards"><thead><tr><th>When</th><th>Plate</th><th>Location</th><th class="num">Amount</th></tr></thead><tbody>${d.outside.slice().reverse().map((x) => `<tr><td class="small">${esc(fDT(x.at))}</td><td>${esc(x.plate)}</td><td class="small">${esc(x.location)}</td><td class="num">${money(x.amount)}</td></tr>`).join("")}</tbody></table></div>` : ""}</details>`;
   const byRes = (r) => d.trips.find((t) => t.res === r);
   $("view").querySelectorAll("[data-bill]").forEach((b) => b.onclick = () => { const t = byRes(b.dataset.bill); invoiceForm(null, { res: t.res, items: { tolls: t.owed } }); });
   $("view").querySelectorAll("[data-copyb]").forEach((b) => b.onclick = () => { const t = byRes(b.dataset.copyb); copy(`Toll breakdown — ${t.guest}, reservation #${t.res}\n` + t.tolls.map((x) => `${fDT(x.at)} · ${x.location} · ${money(x.amount)}`).join("\n") + `\nTotal: ${money(t.amount)}`); });
@@ -249,7 +276,7 @@ async function vInvoices() {
   $("view").innerHTML = `
     <div class="bar-actions"><select id="vSt"><option value="">All statuses</option><option value="open">Open</option><option value="paid">Paid</option><option value="declined">Declined</option><option value="canceled">Canceled</option></select><span class="grow"></span><button class="btn primary" type="button" id="vNew">Record invoice</button></div>
     <div class="grid cols-4" id="vKpi"></div>
-    <div class="tbl section"><table><thead><tr><th>Sent</th><th>Guest</th><th>Invoice #</th><th class="num">Tolls</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Other</th><th class="num">Total</th><th>Status</th></tr></thead><tbody id="vBody"></tbody><tfoot id="vFoot"></tfoot></table></div>`;
+    <div class="tbl section"><table class="cards"><thead><tr><th>Guest</th><th>Sent</th><th>Invoice #</th><th class="num">Tolls</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Other</th><th class="num">Total</th><th>Status</th></tr></thead><tbody id="vBody"></tbody><tfoot id="vFoot"></tfoot></table></div>`;
   const draw = () => {
     const st = $("vSt").value, L = invoices.filter((i) => !st || i.status === st);
     const other = (i) => r2(i.total - (Number(i.items.tolls) || 0) - (Number(i.items.evOn) || 0) - (Number(i.items.evPost) || 0));
@@ -258,7 +285,7 @@ async function vInvoices() {
       <div class="card kpi"><div class="lbl ev-on">On-trip EV charging</div><div class="val">${money(sum("evOn", live))}</div></div>
       <div class="card kpi"><div class="lbl ev-post">Post-trip EV charging</div><div class="val">${money(sum("evPost", live))}</div></div>
       <div class="card kpi"><div class="lbl">Open, waiting on guest</div><div class="val">${money(L.filter((i) => i.status === "open").reduce((a, i) => a + i.total, 0))}</div></div>`;
-    $("vBody").innerHTML = L.length ? L.map((i) => `<tr class="click" data-invrow="${i.id}"><td class="small">${esc(fDate(i.sent_on))}</td><td><b>${esc(i.guest || "Trip #" + i.res)}</b><div class="muted small">${esc(i.plate || "")} · #${esc(i.res)}</div></td><td class="small">${esc(i.invoice_no || "—")}</td>
+    $("vBody").innerHTML = L.length ? L.map((i) => `<tr class="click" data-invrow="${i.id}"><td><b>${esc(i.guest || "Trip #" + i.res)}</b><div class="muted small">${esc(i.plate || "")} · #${esc(i.res)}</div></td><td class="small">${esc(fDate(i.sent_on))}</td><td class="small">${esc(i.invoice_no || "—")}</td>
       <td class="num toll-c">${money(i.items.tolls)}</td><td class="num ev-on">${money(i.items.evOn)}</td><td class="num ev-post">${money(i.items.evPost)}</td><td class="num">${money(other(i))}</td><td class="num"><b>${money(i.total)}</b></td><td>${invPill(i.status)}</td></tr>`).join("")
       : `<tr><td colspan="9" class="empty">No invoices recorded yet. When you send a guest an invoice on Turo, record it here.</td></tr>`;
     $("vFoot").innerHTML = L.length ? `<tr><td colspan="3">Total (excluding declined and canceled)</td><td class="num">${money(sum("tolls", live))}</td><td class="num">${money(sum("evOn", live))}</td><td class="num">${money(sum("evPost", live))}</td><td class="num">${money(live.reduce((a, i) => a + other(i), 0))}</td><td class="num">${money(live.reduce((a, i) => a + i.total, 0))}</td><td></td></tr>` : "";
@@ -272,7 +299,7 @@ async function vEarnings() {
   const { cars, months } = await api("/api/earnings");
   $("view").innerHTML = `<div class="bar-actions"><select id="eCar"><option value="">All cars</option>${cars.map((c) => `<option value="${esc(c.plate)}">${esc(c.plate)} · ${esc(c.name || "")}</option>`).join("")}</select><span class="muted small">Trips count in the month they end. Total earnings are what Turo pays you, including charging and tolls guests paid back.</span></div>
     <div class="card"><h2>Total earnings by month</h2><div id="eChart"></div></div>
-    <div class="tbl section"><table><thead><tr><th>Month</th><th class="num">Trips</th><th class="num">Trip earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Tolls</th><th class="num hide-sm">Delivery</th><th class="num">Total earnings</th></tr></thead><tbody id="eBody"></tbody><tfoot id="eFoot"></tfoot></table></div>`;
+    <div class="tbl section"><table class="cards"><thead><tr><th>Month</th><th class="num">Trips</th><th class="num">Trip earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Tolls</th><th class="num hide-sm">Delivery</th><th class="num">Total earnings</th></tr></thead><tbody id="eBody"></tbody><tfoot id="eFoot"></tfoot></table></div>`;
   const draw = () => {
     const car = $("eCar").value;
     const rows = months.map((m) => { const cs = Object.entries(m.cars).filter(([p]) => !car || p === car).map(([, v]) => v);
@@ -320,7 +347,7 @@ async function vShared() {
         ${L("− Monthly expenses", "−" + money(m.exp), "", m.expenses.map((e) => `${esc(e.name)} ${money(e.amount)} (${e.paidBy === "partner" ? esc(P) : "you"})`).join(" · "))}
         ${L("Each half", money(m.half), "total")}
       </div></div></div>
-    <div class="card section"><h2>Trips</h2><div class="tbl" style="box-shadow:none"><table><thead><tr><th>Guest</th><th>Ends</th><th class="num">Total earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Tolls</th><th class="num hide-sm">Other pass-through</th><th class="num hide-sm">Delivery share</th><th class="num">To split</th></tr></thead>
+    <div class="card section"><h2>Trips</h2><div class="tbl" style="box-shadow:none"><table class="cards"><thead><tr><th>Guest</th><th>Ends</th><th class="num">Total earnings</th><th class="num">On-trip EV</th><th class="num">Post-trip EV</th><th class="num">Tolls</th><th class="num hide-sm">Other pass-through</th><th class="num hide-sm">Delivery share</th><th class="num">To split</th></tr></thead>
       <tbody>${m.rows.map((r) => `<tr class="click" data-trip="${esc(r.res)}"><td><b>${esc(r.guest)}</b>${r.status !== "Completed" ? ` <span class="pill">${esc(r.status)}</span>` : ""}</td><td class="small">${esc(fDate(r.end_at))}</td><td class="num">${money(r.total)}</td><td class="num ev-on">${money(r.evOn)}</td><td class="num ev-post">${money(r.evPost)}</td><td class="num toll-c">${money(r.tolls)}</td><td class="num hide-sm">${money(r.otherPass)}</td><td class="num hide-sm">${money(r.delivery)}</td><td class="num"><b>${money(r.toSplit)}</b></td></tr>`).join("")}</tbody>
       <tfoot><tr><td colspan="2">Total</td><td class="num">${money(m.total)}</td><td class="num">${money(m.evOn)}</td><td class="num">${money(m.evPost)}</td><td class="num">${money(m.tolls)}</td><td class="num hide-sm">${money(m.otherPass)}</td><td class="num hide-sm">${money(m.delivery)}</td><td class="num">${money(m.toSplit)}</td></tr></tfoot></table></div></div>
     <div class="card section"><h2>Expenses for ${esc(fMonth(m.month))} <span class="muted small" style="font-weight:500">${m.customExpenses ? "Set for this month" : "Using the defaults from Settings"}</span></h2>
