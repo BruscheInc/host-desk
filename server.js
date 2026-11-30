@@ -133,7 +133,15 @@ async function tollView() {
 /* ---------- app ---------- */
 const app = express();
 app.set("trust proxy", true);
-app.use(express.json({ limit: "2mb" }));
+// The daily reader runs on turo.com / ntta.org in Jose's browser and posts straight here with the sync key.
+const SYNC_ORIGINS = /^https:\/\/([a-z0-9-]+\.)*(turo\.com|ntta\.org)$/;
+app.use(["/api/sync", "/healthz"], (req, res, next) => {
+  const o = req.headers.origin || "";
+  if (SYNC_ORIGINS.test(o)) { res.set("Access-Control-Allow-Origin", o); res.set("Access-Control-Allow-Headers", "Content-Type, X-Sync-Key"); res.set("Access-Control-Allow-Methods", "POST, GET, OPTIONS"); res.set("Vary", "Origin"); }
+  if (req.method === "OPTIONS") return res.status(204).end();
+  next();
+});
+app.use(express.json({ limit: "4mb" }));
 app.get("/healthz", (req, res) => res.json({ ok: true }));
 
 app.post("/api/login", async (req, res) => {
@@ -243,7 +251,7 @@ app.post("/api/sync/turo", syncWrap(async (req, res) => {
       VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,'{}',now(),now())
       ON CONFLICT (res) DO UPDATE SET guest=COALESCE(NULLIF(hk_trips.guest,''),EXCLUDED.guest), plate=COALESCE(NULLIF(hk_trips.plate,''),EXCLUDED.plate),
         start_at=COALESCE(EXCLUDED.start_at,hk_trips.start_at), end_at=COALESCE(EXCLUDED.end_at,hk_trips.end_at), pickup=COALESCE(NULLIF(EXCLUDED.pickup,''),hk_trips.pickup),
-        status=COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status), total=COALESCE(EXCLUDED.total,hk_trips.total), synced_at=now(),
+        status=COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status), total=CASE WHEN hk_trips.fees='{}'::jsonb OR hk_trips.fees ? 'fromSync' THEN COALESCE(EXCLUDED.total,hk_trips.total) ELSE hk_trips.total END, synced_at=now(),
         updated_at=CASE WHEN (hk_trips.status,hk_trips.start_at,hk_trips.end_at,hk_trips.total) IS DISTINCT FROM (COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status),COALESCE(EXCLUDED.start_at,hk_trips.start_at),COALESCE(EXCLUDED.end_at,hk_trips.end_at),COALESCE(EXCLUDED.total,hk_trips.total)) THEN now() ELSE hk_trips.updated_at END
       RETURNING (xmax = 0) AS inserted`,
       [resId, t.guest || "", t.plate || "", t.vehicle || "", t.start || null, t.end || null, t.pickup || "", t.status || "", t.total == null || t.total === "" ? null : r2(t.total)]);
@@ -259,6 +267,16 @@ app.post("/api/sync/turo", syncWrap(async (req, res) => {
           total=EXCLUDED.total, paid_on=COALESCE(EXCLUDED.paid_on,hk_invoices.paid_on), sent_on=COALESCE(hk_invoices.sent_on,EXCLUDED.sent_on)`,
         [resId, no, i.sent_on || null, status, JSON.stringify(items), total, i.paid_on || null, i.label || null]);
       inv++;
+    }
+    // Trips the monthly CSV hasn't covered yet: add live invoice amounts to the total and show their charging/toll lines.
+    const cur = (await db(`SELECT fees FROM hk_trips WHERE res=$1`, [resId])).rows[0];
+    if (cur && (!Object.keys(cur.fees || {}).length || cur.fees.fromSync)) {
+      const L = (await db(`SELECT items FROM hk_invoices WHERE res=$1 AND ${LIVE}`, [resId])).rows;
+      const sumK = (k) => r2(L.reduce((a, x) => a + (Number(x.items[k]) || 0), 0));
+      const fees = { fromSync: true, evOn: sumK("evOn"), evPost: sumK("evPost"), tolls: sumK("tolls"), airportFee: sumK("airportFee"), excess: sumK("excess"), cleaning: sumK("cleaning"), late: sumK("late") };
+      const extra = r2(L.reduce((a, x) => a + Object.values(x.items).reduce((b, v) => b + (Number(v) || 0), 0), 0));
+      const base = t.total == null || t.total === "" ? null : r2(t.total);
+      await db(`UPDATE hk_trips SET fees=$2, total=COALESCE($3, total) WHERE res=$1`, [resId, JSON.stringify(fees), base == null ? null : r2(base + extra)]);
     }
   }
   await db(`INSERT INTO hk_imports (kind,filename,rows,changed,by_user) VALUES ('turo-sync','daily sync',$1,$2,$3)`, [trips.length, added, req.user.name]);

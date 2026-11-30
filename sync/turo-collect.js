@@ -2,7 +2,7 @@
 // Starts in the background; read window.__hd.done / window.__hd.out (JSON) / window.__hd.err afterwards.
 (() => {
   const S = (window.__hd = { done: false, out: null, err: null, log: [] });
-  const DAYS_BACK = 75; // history trips that ended within this many days are re-read (statuses, late invoices)
+  const DAYS_BACK = Number(window.__hdDaysBack || 30); // history trips that ended within this many days are re-read (statuses, late invoices)
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const f = document.createElement("iframe");
   f.style.cssText = "position:fixed;left:-5000px;top:0;width:1200px;height:900px";
@@ -65,7 +65,8 @@
         const loc = (t.match(/\n(?:LOCATION|DELIVERY)\n([^\n]+)/) || [])[1] || "";
         const total = money((t.match(/TOTAL EARNINGS\s*\n\s*([^\n]+)/) || [])[1]);
         let status = canceled ? (/Turo canceled/i.test(txt) ? "Turo cancellation" : /^Host|You canceled/i.test(txt) ? "Host cancellation" : "Guest cancellation")
-          : it.from === "booked" ? (/In progress/i.test(txt) || /In progress/i.test(t.slice(0, 3000)) ? "In-progress" : "Booked") : "Completed";
+          : "Completed";
+        if (!canceled && it.from === "booked" && d) { const st = new Date(ts(d[2], d[3])), en = new Date(ts(d[5], d[6])); status = now < st ? "Booked" : now <= en ? "In-progress" : "Completed"; }
         const head = (t.match(/\n([^\n]{1,40}?)[’']S TRIP\n/) || [])[1];
         const name = head ? head.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : guest.replace(/^.*?, TX /, "").trim();
         const trip = { res: it.id, guest: name, plate, start: d ? ts(d[2], d[3]) : null, end: d ? ts(d[5], d[6]) : null, pickup: loc.trim(), status, total, invoices: [] };
