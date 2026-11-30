@@ -326,6 +326,7 @@ app.post("/api/me/password", wrap(async (req, res) => {
 }));
 
 app.use(express.static(path.join(__dirname, "public"), { maxAge: 0 }));
+app.get(/\.(ico|png|svg|webmanifest|js|css|map|txt)$/, (req, res) => res.status(404).end());
 app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
 const PORT = process.env.PORT || 3000;
