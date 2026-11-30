@@ -91,6 +91,10 @@
         S.log.push(`${trip.res} ${trip.guest} ${trip.status} ${trip.invoices.length} inv`);
       }
       S.out = JSON.stringify({ trips });
+      if (window.__hdKey) {
+        const r = await fetch((window.__hdBase || "https://host-desk-production.up.railway.app") + "/api/sync/turo", { method: "POST", headers: { "Content-Type": "application/json", "X-Sync-Key": window.__hdKey }, body: S.out });
+        S.posted = r.status + " " + (await r.text());
+      }
     } catch (e) { S.err = String(e && e.stack || e); }
     f.remove(); S.done = true;
   })();

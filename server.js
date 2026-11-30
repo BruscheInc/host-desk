@@ -135,7 +135,7 @@ const app = express();
 app.set("trust proxy", true);
 // The daily reader runs on turo.com / ntta.org in Jose's browser and posts straight here with the sync key.
 const SYNC_ORIGINS = /^https:\/\/([a-z0-9-]+\.)*(turo\.com|ntta\.org)$/;
-app.use(["/api/sync", "/healthz"], (req, res, next) => {
+app.use(["/api/sync", "/healthz", "/sync"], (req, res, next) => {
   const o = req.headers.origin || "";
   if (SYNC_ORIGINS.test(o)) { res.set("Access-Control-Allow-Origin", o); res.set("Access-Control-Allow-Headers", "Content-Type, X-Sync-Key"); res.set("Access-Control-Allow-Methods", "POST, GET, OPTIONS"); res.set("Vary", "Origin"); }
   if (req.method === "OPTIONS") return res.status(204).end();
@@ -143,6 +143,7 @@ app.use(["/api/sync", "/healthz"], (req, res, next) => {
 });
 app.use(express.json({ limit: "4mb" }));
 app.get("/healthz", (req, res) => res.json({ ok: true }));
+app.get("/sync/turo-collect.js", (req, res) => res.type("text/plain").set("Cache-Control", "no-store").sendFile(path.join(__dirname, "sync", "turo-collect.js")));
 
 app.post("/api/login", async (req, res) => {
   try {
