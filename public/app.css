@@ -49,7 +49,8 @@ main{min-width:0}
   .shell{grid-template-columns:1fr}
   .rail{position:sticky;top:0;height:auto;flex-direction:row;align-items:center;overflow-x:auto;padding:8px 10px;z-index:6;border-right:0;border-bottom:1px solid var(--line)}
   .brand span,.rail-foot{display:none}
-  #nav{display:flex;gap:2px}
+  #nav{display:flex;gap:2px;flex:none}
+  .brand{flex:none}
   #nav a{padding:8px 10px;white-space:nowrap;font-size:14px}
   #nav a svg{display:none}
   .top{position:static;padding:14px 16px}
