@@ -34,6 +34,9 @@ async function migrate() {
   await db(`CREATE UNIQUE INDEX IF NOT EXISTS hk_invoices_no ON hk_invoices (invoice_no) WHERE invoice_no IS NOT NULL`);
   await db(`ALTER TABLE hk_invoices ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'`);
   await db(`ALTER TABLE hk_trips ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ`);
+  // Repair: an early sync read some finished trips' dates a year ahead (Turo hides the year). A finished trip can't be in the future.
+  await db(`UPDATE hk_trips SET start_at=start_at - interval '1 year', end_at=end_at - interval '1 year'
+    WHERE (status = 'Completed' AND start_at > now() + interval '2 days') OR (status ILIKE '%cancel%' AND start_at > now() + interval '150 days')`);
   await db(`CREATE TABLE IF NOT EXISTS hk_templates (key TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'reply', updated_at TIMESTAMPTZ DEFAULT now())`);
   await db(`CREATE TABLE IF NOT EXISTS hk_split_months (plate TEXT NOT NULL, month TEXT NOT NULL, expenses JSONB, paid BOOLEAN NOT NULL DEFAULT false, paid_on DATE, note TEXT, PRIMARY KEY (plate, month))`);
   await db(`CREATE TABLE IF NOT EXISTS hk_imports (id SERIAL PRIMARY KEY, kind TEXT, filename TEXT, rows INT, changed INT, by_user TEXT, at TIMESTAMPTZ DEFAULT now())`);
@@ -251,7 +254,8 @@ app.post("/api/sync/turo", syncWrap(async (req, res) => {
     const r = await db(`INSERT INTO hk_trips (res,guest,plate,vehicle,start_at,end_at,pickup,ret,status,total,fees,synced_at,updated_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,'{}',now(),now())
       ON CONFLICT (res) DO UPDATE SET guest=COALESCE(NULLIF(hk_trips.guest,''),EXCLUDED.guest), plate=COALESCE(NULLIF(hk_trips.plate,''),EXCLUDED.plate),
-        start_at=COALESCE(EXCLUDED.start_at,hk_trips.start_at), end_at=COALESCE(EXCLUDED.end_at,hk_trips.end_at), pickup=COALESCE(NULLIF(EXCLUDED.pickup,''),hk_trips.pickup),
+        start_at=CASE WHEN hk_trips.fees='{}'::jsonb OR hk_trips.fees ? 'fromSync' THEN COALESCE(EXCLUDED.start_at,hk_trips.start_at) ELSE hk_trips.start_at END,
+        end_at=CASE WHEN hk_trips.fees='{}'::jsonb OR hk_trips.fees ? 'fromSync' THEN COALESCE(EXCLUDED.end_at,hk_trips.end_at) ELSE hk_trips.end_at END, pickup=COALESCE(NULLIF(EXCLUDED.pickup,''),hk_trips.pickup),
         status=COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status), total=CASE WHEN hk_trips.fees='{}'::jsonb OR hk_trips.fees ? 'fromSync' THEN COALESCE(EXCLUDED.total,hk_trips.total) ELSE hk_trips.total END, synced_at=now(),
         updated_at=CASE WHEN (hk_trips.status,hk_trips.start_at,hk_trips.end_at,hk_trips.total) IS DISTINCT FROM (COALESCE(NULLIF(EXCLUDED.status,''),hk_trips.status),COALESCE(EXCLUDED.start_at,hk_trips.start_at),COALESCE(EXCLUDED.end_at,hk_trips.end_at),COALESCE(EXCLUDED.total,hk_trips.total)) THEN now() ELSE hk_trips.updated_at END
       RETURNING (xmax = 0) AS inserted`,
